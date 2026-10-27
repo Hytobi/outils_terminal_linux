@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# gitctx - bascule d'identité git façon kubectx
+#
+#   gitctx              liste les contextes (* = actif)
+#   gitctx <nom>        active un contexte
+#   gitctx -            revient au contexte précédent
+#   gitctx -c           affiche le contexte actif
+#   gitctx -s           affiche l'identité effective (user, email, compte github)
+#   gitctx -e <nom>     édite un contexte
+#   gitctx -h           aide
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ctx_dir="$root/contexts"
+active="$root/current.gitconfig"
+
+current() { [ -f "$root/current" ] && cat "$root/current" || true; }
+contexts() { for f in "$ctx_dir"/*.gitconfig; do basename "$f" .gitconfig; done; }
+die() { printf '\033[31merror: %s\033[0m\n' "$1" >&2; exit 1; }
+
+switch_to() {
+  [ -f "$ctx_dir/$1.gitconfig" ] || die "contexte '$1' introuvable. Disponibles : $(contexts | paste -sd, -)"
+  local old; old="$(current)"
+  [ -n "$old" ] && [ "$old" != "$1" ] && printf '%s' "$old" > "$root/previous"
+  cp "$ctx_dir/$1.gitconfig" "$active"
+  printf '%s' "$1" > "$root/current"
+  printf '\033[32mSwitched to context "%s".\033[0m\n' "$1"
+}
+
+case "${1:-}" in
+  "")
+    cur="$(current)"
+    for c in $(contexts); do
+      if [ "$c" = "$cur" ]; then printf '\033[33m* %s\033[0m\n' "$c"; else echo "  $c"; fi
+    done ;;
+  -) [ -f "$root/previous" ] || die "aucun contexte précédent"
+     switch_to "$(cat "$root/previous")" ;;
+  -c|--current) current; echo ;;
+  -s|--status)
+    echo "contexte : $(current)"
+    echo "user     : $(git config --global --includes user.name)"
+    echo "email    : $(git config --global --includes user.email)"
+    gh="$(git config --global --includes credential.https://github.com.username || true)"
+    [ -n "$gh" ] && echo "github   : $gh" || true ;;
+  -e|--edit)
+    [ -n "${2:-}" ] || die "usage: gitctx -e <nom>"
+    code --wait "$ctx_dir/$2.gitconfig"
+    [ "$(current)" = "$2" ] && switch_to "$2" || true ;;  # recharge si actif
+  -h|--help) sed -n '4,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" ;;
+  *) switch_to "$1" ;;
+esac

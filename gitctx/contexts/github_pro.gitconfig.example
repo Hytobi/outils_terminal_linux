@@ -1,0 +1,7 @@
+# Contexte github_pro : compte GitHub professionnel (copier en github_pro.gitconfig)
+[user]
+	name = Prénom Nom
+	email = prenom.nom@entreprise.example
+# Compte utilisé par Git Credential Manager pour github.com
+[credential "https://github.com"]
+	username = <login GitHub pro>

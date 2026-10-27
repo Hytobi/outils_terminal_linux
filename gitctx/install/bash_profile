@@ -1,0 +1,2 @@
+# charge ~/.bashrc (Git Bash)
+test -f ~/.bashrc && . ~/.bashrc

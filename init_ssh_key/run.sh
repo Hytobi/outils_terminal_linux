@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Pour chaque VM du .env : crée une clé SSH ed25519 dédiée, dépose la clé publique sur la VM avec le
+# mot de passe (une seule fois), vérifie la connexion par clé, puis écrit un alias dans la config SSH.
+# Ensuite : « ssh <VMn_NAME> », sans mot de passe.
+#
+# Clés dans ~/.ssh/auth_vm/ (KEY_DIR pour changer). Alias dans ~/.ssh/auth_vm/config/default, ou config/prod
+# pour les VM avec VMn_PROD=1 (proposées par « sshctx prod » seulement) ; tous inclus par ~/.ssh/config.
+# Relançable : une VM dont la clé existe déjà est passée ; --force la refait (ancienne clé gardée en .old).
+#
+# Usage : ./run.sh                (toutes les VM)
+#         ./run.sh gitlab         (seulement celles nommées)
+#         ./run.sh --force gitlab (nouvelle clé même si elle existe)
+#         ./run.sh -h             (cette aide)
+# =============================================================================
+set -euo pipefail
+
+# Aide = commentaire d'en-tête du script
+usage() { sed -n '2,/^set -euo/{/^# *==*$/d;s/^# \{0,1\}//p}' "$0"; }
+
+# Couleurs seulement dans un terminal (pas dans un fichier ou un pipe), désactivables par NO_COLOR=1
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else G="" R="" Y="" B="" N=""; fi
+
+FORCE=0; NAMES=()
+for a in "$@"; do
+  case "$a" in
+    --force) FORCE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) echo "${R}Erreur : option inconnue $a (--force, -h)${N}" >&2; exit 1 ;;
+    *) NAMES+=("$a") ;;
+  esac
+done
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+[[ -f "${HERE}/.env" ]] || { echo "${R}Erreur : ${HERE}/.env absent (copier .env.example)${N}" >&2; exit 1; }
+# Lecture littérale CLE=valeur (pas de source) : *, #, $, espaces et guillemets du mot de passe gardés tels quels
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+  k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+  # Une paire de guillemets englobante est retirée (VM1_PASSWORD="a b" ou 'a b')
+  if [[ "$v" =~ ^\"(.*)\"$ || "$v" =~ ^\'(.*)\'$ ]]; then v="${BASH_REMATCH[1]}"; fi
+  printf -v "$k" '%s' "$v"
+done < "${HERE}/.env"
+
+KEY_DIR="${KEY_DIR:-${HOME%/}/.ssh/auth_vm}"
+SSH_CONFIG="${HOME%/}/.ssh/config"
+mkdir -p "$KEY_DIR"
+chmod 700 "${HOME%/}/.ssh" "$KEY_DIR"
+
+# Mot de passe fourni à ssh par SSH_ASKPASS (variable d'environnement) : ni sshpass, ni fichier, ni saisie
+ASKPASS="$(mktemp)"
+trap 'rm -f "$ASKPASS"' EXIT
+# $AUTH_VM_PASSWORD est lu par le script askpass, pas ici
+# shellcheck disable=SC2016
+printf '#!/bin/sh\nprintf "%%s\\n" "$AUTH_VM_PASSWORD"\n' > "$ASKPASS"
+chmod 700 "$ASKPASS"
+
+CONFIG_DIR="${KEY_DIR}/config"
+NEW_DEFAULT="$(mktemp)"; NEW_PROD="$(mktemp)"
+trap 'rm -f "$ASKPASS" "$NEW_DEFAULT" "$NEW_PROD"' EXIT
+for f in "$NEW_DEFAULT" "$NEW_PROD"; do echo "# Généré par init_ssh_key/run.sh (${HERE}) : ne pas modifier à la main" > "$f"; done
+
+# Échec du dépôt : clé neuve retirée et ancienne remise (avec --force), « clé présente » = VM configurée
+drop_new_key() {
+  rm -f "$1" "$1.pub"
+  if [[ -f "$1.old" ]]; then mv -f "$1.old" "$1"; mv -f "$1.pub.old" "$1.pub" 2>/dev/null || true; fi
+}
+
+FAILED=()
+i=1
+while name_var="VM${i}_NAME"; [[ -n "${!name_var:-}" ]]; do
+  name="${!name_var}"
+  ip_var="VM${i}_IP"; user_var="VM${i}_USER"; pass_var="VM${i}_PASSWORD"; port_var="VM${i}_PORT"
+  ip="${!ip_var:?VM${i}_IP manquant}"; user="${!user_var:?VM${i}_USER manquant}"
+  port="${!port_var:-22}"; password="${!pass_var:-}"
+  key="${KEY_DIR}/${name}_ed25519"
+  prod_var="VM${i}_PROD"; prod_lc="VM${i}_prod"
+  if [[ "${!prod_var:-${!prod_lc:-0}}" == 1 ]]; then target="$NEW_PROD"; else target="$NEW_DEFAULT"; fi
+  n=$i; i=$((i + 1))
+
+  # Alias écrit pour toutes les VM du .env, même celles non traitées cette fois
+  cat >> "$target" <<EOF
+
+Host ${name}
+  HostName ${ip}
+  Port ${port}
+  User ${user}
+  IdentityFile ${key}
+  IdentitiesOnly yes
+EOF
+
+  if [[ ${#NAMES[@]} -gt 0 ]] && [[ " ${NAMES[*]} " != *" ${name} "* ]]; then continue; fi
+  echo; echo "${B}==> ${name}${N} (${user}@${ip}:${port})"
+
+  if [[ -f "$key" ]]; then
+    if [[ $FORCE -eq 0 ]]; then echo " ${Y}-- déjà configurée, passée (--force pour refaire)${N}"; continue; fi
+  fi
+  if [[ -z "$password" ]]; then
+    echo " ${R}KO VM${n}_PASSWORD vide : impossible de déposer la clé${N}" >&2; FAILED+=("$name"); continue
+  fi
+  if [[ -f "$key" ]]; then mv -f "$key" "${key}.old"; mv -f "${key}.pub" "${key}.pub.old" 2>/dev/null || true; fi
+  ssh-keygen -q -t ed25519 -N "" -C "auth_vm:${name}" -f "$key"
+
+  common=(-p "$port" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+  # Dépôt idempotent de la clé publique (lue sur l'entrée standard)
+  if ! AUTH_VM_PASSWORD="$password" SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force \
+      ssh "${common[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
+      "${user}@${ip}" \
+      'umask 077; mkdir -p ~/.ssh; read -r k; grep -qxF "$k" ~/.ssh/authorized_keys 2>/dev/null || echo "$k" >> ~/.ssh/authorized_keys' \
+      < "${key}.pub"; then
+    echo " ${R}KO dépôt de la clé refusé (mot de passe, IP, ou SSH par mot de passe désactivé)${N}" >&2
+    drop_new_key "$key"; FAILED+=("$name"); continue
+  fi
+
+  if ssh "${common[@]}" -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes "${user}@${ip}" true; then
+    echo " ${G}OK connexion par clé${N}"
+  else
+    echo " ${R}KO clé déposée mais connexion par clé refusée (droits de ~/.ssh sur la VM ?)${N}" >&2
+    drop_new_key "$key"; FAILED+=("$name")
+  fi
+done
+[[ $i -gt 1 ]] || { echo "${R}Erreur : aucune VM dans .env (VM1_NAME…)${N}" >&2; exit 1; }
+
+# Ancienne version : config était un fichier unique (généré, donc recréé ici en dossier)
+[[ -f "$CONFIG_DIR" ]] && rm -f "$CONFIG_DIR"
+mkdir -p "$CONFIG_DIR"
+mv "$NEW_DEFAULT" "${CONFIG_DIR}/default"; mv "$NEW_PROD" "${CONFIG_DIR}/prod"
+chmod 600 "${CONFIG_DIR}/default" "${CONFIG_DIR}/prod"
+# Include en tête de ~/.ssh/config (ignoré par ssh s'il est placé après un bloc Host), ancien Include retiré
+touch "$SSH_CONFIG"
+if ! grep -qxF "Include ${CONFIG_DIR}/*" "$SSH_CONFIG"; then
+  { echo "Include ${CONFIG_DIR}/*"; echo; grep -vxF "Include ${KEY_DIR}/config" "$SSH_CONFIG" || true; } > "${SSH_CONFIG}.new"
+  mv "${SSH_CONFIG}.new" "$SSH_CONFIG"
+  chmod 600 "$SSH_CONFIG"
+fi
+
+[[ ${#FAILED[@]} -eq 0 ]] || { echo; echo "${R}${B}Échec : ${FAILED[*]}${N}" >&2; exit 1; }
+echo; echo "${G}${B}Terminé${N} : ssh <nom> (alias dans ${CONFIG_DIR}/), ou sshctx [prod]"

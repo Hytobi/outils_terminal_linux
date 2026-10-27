@@ -1,0 +1,3 @@
+# gitctx : identité active (doit rester en fin de fichier)
+[include]
+	path = ~/.gitctx/current.gitconfig

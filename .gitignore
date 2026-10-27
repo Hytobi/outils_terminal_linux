@@ -1,0 +1,3 @@
+# Données personnelles : jamais versionnées
+.env
+gitctx/contexts/*.gitconfig

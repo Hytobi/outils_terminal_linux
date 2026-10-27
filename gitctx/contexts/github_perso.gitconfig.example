@@ -1,0 +1,7 @@
+# Contexte github_perso : compte GitHub personnel (copier en github_perso.gitconfig)
+[user]
+	name = Prénom Nom
+	email = <id>+<login>@users.noreply.github.com
+# Compte utilisé par Git Credential Manager pour github.com
+[credential "https://github.com"]
+	username = <login GitHub perso>

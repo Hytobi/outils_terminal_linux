@@ -1,0 +1,11 @@
+# Outils terminal
+
+Petits outils en bash pour Git Bash (Windows) et Linux. Chaque dossier a son propre README, avec l'installation et l'utilisation.
+
+| Outil | À quoi il sert | Commande |
+|-------|----------------|----------|
+| [gitctx](gitctx/README.md) | Changer d'identité git (nom, email, compte GitHub) entre plusieurs contextes, comme `kubectx` | `gitctx github_perso` |
+| [init_ssh_key](init_ssh_key/README.md) | Créer une clé SSH par VM listée dans `.env`, la déposer sur la VM et écrire les alias SSH | `./run.sh` |
+| [sshctx](sshctx/README.md) | Menu pour se connecter aux VM créées par init_ssh_key (`sshctx prod` pour la prod) | `sshctx` |
+
+`init_ssh_key` et `sshctx` vont ensemble : lancer d'abord `init_ssh_key`, puis se connecter avec `sshctx`.

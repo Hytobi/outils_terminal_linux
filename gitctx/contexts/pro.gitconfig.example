@@ -1,0 +1,4 @@
+# Contexte pro : GitLab de l'entreprise (copier en pro.gitconfig dans ~/.gitctx/contexts/)
+[user]
+	name = Prénom Nom
+	email = prenom.nom@entreprise.example

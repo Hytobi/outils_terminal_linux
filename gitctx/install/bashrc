@@ -1,0 +1,2 @@
+# gitctx : bascule d'identité git
+alias gitctx="$HOME/.gitctx/gitctx"
