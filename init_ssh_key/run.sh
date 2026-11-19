@@ -4,8 +4,9 @@
 # mot de passe (une seule fois), vérifie la connexion par clé, puis écrit un alias dans la config SSH.
 # Ensuite : « ssh <VMn_NAME> », sans mot de passe.
 #
-# Clés dans ~/.ssh/auth_vm/ (KEY_DIR pour changer). Alias dans ~/.ssh/auth_vm/config/default, ou config/prod
-# pour les VM avec VMn_PROD=1 (proposées par « sshctx prod » seulement) ; tous inclus par ~/.ssh/config.
+# Groupe de la VM : VMn_GROUP (en minuscules), sinon « prod » si VMn_PROD=1, sinon « defaut ».
+# Clés dans ~/.ssh/auth_vm/<groupe>/ (KEY_DIR pour changer), alias dans ~/.ssh/auth_vm/config/<groupe>
+# (proposés par « sshctx <groupe> »), tous inclus par ~/.ssh/config. Une clé rangée ailleurs est déplacée.
 # Relançable : une VM dont la clé existe déjà est passée ; --force la refait (ancienne clé gardée en .old).
 #
 # Usage : ./run.sh                (toutes les VM)
@@ -57,14 +58,26 @@ printf '#!/bin/sh\nprintf "%%s\\n" "$AUTH_VM_PASSWORD"\n' > "$ASKPASS"
 chmod 700 "$ASKPASS"
 
 CONFIG_DIR="${KEY_DIR}/config"
-NEW_DEFAULT="$(mktemp)"; NEW_PROD="$(mktemp)"
-trap 'rm -f "$ASKPASS" "$NEW_DEFAULT" "$NEW_PROD"' EXIT
-for f in "$NEW_DEFAULT" "$NEW_PROD"; do echo "# Généré par init_ssh_key/run.sh (${HERE}) : ne pas modifier à la main" > "$f"; done
+# Config régénérée dans un dossier temporaire, puis mise à la place de config/ à la fin
+NEW_CONFIG="$(mktemp -d "${KEY_DIR}/.config.XXXXXX")"
+trap 'rm -f "$ASKPASS"; rm -rf "$NEW_CONFIG"' EXIT
 
 # Échec du dépôt : clé neuve retirée et ancienne remise (avec --force), « clé présente » = VM configurée
 drop_new_key() {
   rm -f "$1" "$1.pub"
   if [[ -f "$1.old" ]]; then mv -f "$1.old" "$1"; mv -f "$1.pub.old" "$1.pub" 2>/dev/null || true; fi
+}
+
+# Clé absente de son groupe mais présente ailleurs (autre groupe, ou racine de KEY_DIR) : déplacée avec ses .pub/.old
+place_key() {
+  local key="$1" name="$2" old f
+  [[ -f "$key" ]] && return 0
+  for old in "${KEY_DIR}/${name}_ed25519" "${KEY_DIR}"/*/"${name}_ed25519"; do
+    [[ -f "$old" && "$old" != "$key" ]] || continue
+    for f in "" .pub .old .pub.old; do if [[ -e "${old}${f}" ]]; then mv -f "${old}${f}" "${key}${f}"; fi; done
+    echo "${Y}-- ${name} : clé déplacée de ${old} vers ${key}${N}"
+    return 0
+  done
 }
 
 FAILED=()
@@ -74,9 +87,19 @@ while name_var="VM${i}_NAME"; [[ -n "${!name_var:-}" ]]; do
   ip_var="VM${i}_IP"; user_var="VM${i}_USER"; pass_var="VM${i}_PASSWORD"; port_var="VM${i}_PORT"
   ip="${!ip_var:?VM${i}_IP manquant}"; user="${!user_var:?VM${i}_USER manquant}"
   port="${!port_var:-22}"; password="${!pass_var:-}"
-  key="${KEY_DIR}/${name}_ed25519"
-  prod_var="VM${i}_PROD"; prod_lc="VM${i}_prod"
-  if [[ "${!prod_var:-${!prod_lc:-0}}" == 1 ]]; then target="$NEW_PROD"; else target="$NEW_DEFAULT"; fi
+  group_var="VM${i}_GROUP"; prod_var="VM${i}_PROD"; prod_lc="VM${i}_prod"
+  group="${!group_var:-}"
+  if [[ -z "$group" ]]; then if [[ "${!prod_var:-${!prod_lc:-0}}" == 1 ]]; then group=prod; else group=defaut; fi; fi
+  group="${group,,}"
+  # Le groupe devient un nom de dossier et de fichier ; « config » est pris par le dossier des alias
+  if [[ ! "$group" =~ ^[a-z0-9_-]+$ || "$group" == config ]]; then
+    echo "${R}Erreur : VM${i}_GROUP=${group} invalide (lettres, chiffres, _ et -, pas « config »)${N}" >&2; exit 1
+  fi
+  mkdir -p "${KEY_DIR}/${group}"; chmod 700 "${KEY_DIR}/${group}"
+  key="${KEY_DIR}/${group}/${name}_ed25519"
+  place_key "$key" "$name"
+  target="${NEW_CONFIG}/${group}"
+  [[ -f "$target" ]] || echo "# Généré par init_ssh_key/run.sh (${HERE}) : ne pas modifier à la main" > "$target"
   n=$i; i=$((i + 1))
 
   # Alias écrit pour toutes les VM du .env, même celles non traitées cette fois
@@ -91,7 +114,7 @@ Host ${name}
 EOF
 
   if [[ ${#NAMES[@]} -gt 0 ]] && [[ " ${NAMES[*]} " != *" ${name} "* ]]; then continue; fi
-  echo; echo "${B}==> ${name}${N} (${user}@${ip}:${port})"
+  echo; echo "${B}==> ${name}${N} (${user}@${ip}:${port}, groupe ${group})"
 
   if [[ -f "$key" ]]; then
     if [[ $FORCE -eq 0 ]]; then echo " ${Y}-- déjà configurée, passée (--force pour refaire)${N}"; continue; fi
@@ -122,11 +145,10 @@ EOF
 done
 [[ $i -gt 1 ]] || { echo "${R}Erreur : aucune VM dans .env (VM1_NAME…)${N}" >&2; exit 1; }
 
-# Ancienne version : config était un fichier unique (généré, donc recréé ici en dossier)
-[[ -f "$CONFIG_DIR" ]] && rm -f "$CONFIG_DIR"
-mkdir -p "$CONFIG_DIR"
-mv "$NEW_DEFAULT" "${CONFIG_DIR}/default"; mv "$NEW_PROD" "${CONFIG_DIR}/prod"
-chmod 600 "${CONFIG_DIR}/default" "${CONFIG_DIR}/prod"
+# config/ est entièrement généré (y compris l'ancien fichier unique « config ») : remplacé, groupes disparus retirés
+rm -rf "$CONFIG_DIR"
+mv "$NEW_CONFIG" "$CONFIG_DIR"
+chmod 700 "$CONFIG_DIR"; chmod 600 "$CONFIG_DIR"/*
 # Include en tête de ~/.ssh/config (ignoré par ssh s'il est placé après un bloc Host), ancien Include retiré
 touch "$SSH_CONFIG"
 if ! grep -qxF "Include ${CONFIG_DIR}/*" "$SSH_CONFIG"; then
@@ -136,4 +158,4 @@ if ! grep -qxF "Include ${CONFIG_DIR}/*" "$SSH_CONFIG"; then
 fi
 
 [[ ${#FAILED[@]} -eq 0 ]] || { echo; echo "${R}${B}Échec : ${FAILED[*]}${N}" >&2; exit 1; }
-echo; echo "${G}${B}Terminé${N} : ssh <nom> (alias dans ${CONFIG_DIR}/), ou sshctx [prod]"
+echo; echo "${G}${B}Terminé${N} : ssh <nom> (alias dans ${CONFIG_DIR}/), ou sshctx [groupe]"

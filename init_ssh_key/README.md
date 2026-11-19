@@ -29,9 +29,10 @@ VM1_IP=192.168.1.10
 VM1_USER=admin
 VM1_PASSWORD=changeme     # sert seulement au premier dépôt de la clé
 VM1_PORT=22               # facultatif, 22 par défaut
-VM1_PROD=1                # facultatif : VM de prod, proposée seulement par « sshctx prod »
+VM1_GROUP=COQUELLE        # facultatif : groupe de la VM, proposée par « sshctx coquelle »
 ```
 
+- Le groupe est mis en minuscules (`PROD` = `prod`) : lettres, chiffres, `_` et `-`, sauf `config`. Sans `VMn_GROUP`, la VM va dans `defaut`, ou dans `prod` si `VMn_PROD=1` (ancienne forme).
 - Les valeurs sont lues telles quelles. Les guillemets sont facultatifs, et `*`, `#`, `$` et les espaces sont acceptés dans le mot de passe.
 - Pas de commentaire en fin de ligne : il ferait partie de la valeur. Dans l'exemple ci-dessus, ils sont là seulement pour l'explication. Mettez vos commentaires sur une ligne à part.
 
@@ -54,7 +55,7 @@ La sortie affiche un bloc par VM :
 Ensuite :
 
 ```sh
-ssh gitlab                # ou le menu : sshctx / sshctx prod
+ssh gitlab                # ou le menu : sshctx / sshctx <groupe> / sshctx -g
 ```
 
 ## Ce que le script crée
@@ -62,13 +63,13 @@ ssh gitlab                # ou le menu : sshctx / sshctx prod
 ```
 ~/.ssh/config                  <- « Include ~/.ssh/auth_vm/config/* » ajouté en tête
 ~/.ssh/auth_vm/
-├── <nom>_ed25519(.pub)        <- une clé par VM (anciennes clés en .old après --force)
+├── <groupe>/
+│   └── <nom>_ed25519(.pub)    <- une clé par VM (anciennes clés en .old après --force)
 └── config/
-    ├── default                <- alias des VM non marquées prod
-    └── prod                   <- alias des VM avec VMn_PROD=1
+    └── <groupe>               <- alias des VM du groupe (defaut, prod, coquelle…)
 ```
 
-- **Une VM est considérée comme configurée** quand sa clé `~/.ssh/auth_vm/<nom>_ed25519` existe. Si le dépôt échoue, la nouvelle clé est retirée. Avec `--force`, l'ancienne clé est remise en place.
-- **Les fichiers `config/*` sont régénérés à chaque lancement**, donc il ne faut pas les modifier à la main. Pour placer les clés ailleurs, utilisez la variable `KEY_DIR=...`.
+- **Une VM est considérée comme configurée** quand sa clé `~/.ssh/auth_vm/<groupe>/<nom>_ed25519` existe. Si la clé est rangée dans un autre groupe (VM changée de groupe) ou à la racine de `auth_vm/` (ancienne version), elle est déplacée dans le bon groupe à chaque lancement, même pour les VM non nommées en argument. Si le dépôt échoue, la nouvelle clé est retirée. Avec `--force`, l'ancienne clé est remise en place.
+- **Le dossier `config/` est régénéré à chaque lancement** (un groupe sans VM disparaît), donc il ne faut pas le modifier à la main. Pour placer les clés ailleurs, utilisez la variable `KEY_DIR=...`.
 - **Après un `--force` réussi**, l'ancienne clé publique reste dans `~/.ssh/authorized_keys` sur la VM, et l'ancienne clé y donne donc toujours accès. Pour la révoquer, retirez sa ligne à la main.
-- **Toutes les VM sont incluses dans `~/.ssh/config`**, y compris celles de prod : `ssh <vm-prod>` fonctionne donc aussi directement. La séparation prod / non-prod ne concerne que le menu de `sshctx`.
+- **Toutes les VM sont incluses dans `~/.ssh/config`**, quel que soit leur groupe : `ssh <nom>` fonctionne donc aussi directement. Les groupes ne concernent que le menu de `sshctx`.
