@@ -1,0 +1,12 @@
+
+# init_ssh_key : un seul agent SSH pour tous les terminaux Git Bash, clés auth_vm chargées une fois
+# (SUDO_PHRASE demandée une seule fois, jusqu'au redémarrage du PC)
+if [[ $- == *i* ]]; then
+  export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+  ssh-add -l >/dev/null 2>&1
+  # 2 = aucun agent derrière la socket (premier terminal, ou socket restée d'avant un redémarrage)
+  if [[ $? -eq 2 ]]; then rm -f "$SSH_AUTH_SOCK"; eval "$(ssh-agent -a "$SSH_AUTH_SOCK")" >/dev/null; fi
+  if compgen -G "$HOME/.ssh/auth_vm/*/*_ed25519" >/dev/null && ! ssh-add -l 2>/dev/null | grep -q 'auth_vm:'; then
+    ssh-add -q "$HOME"/.ssh/auth_vm/*/*_ed25519
+  fi
+fi

@@ -8,10 +8,14 @@
 # Clés dans ~/.ssh/auth_vm/<groupe>/ (KEY_DIR pour changer), alias dans ~/.ssh/auth_vm/config/<groupe>
 # (proposés par « sshctx <groupe> »), tous inclus par ~/.ssh/config. Une clé rangée ailleurs est déplacée.
 # Relançable : une VM dont la clé existe déjà est passée ; --force la refait (ancienne clé gardée en .old).
+# SUDO_PHRASE (.env) : phrase de passe des clés, ajoutée aussi aux clés existantes qui n'en ont pas.
+# VMn_DNS (.env) : second nom de l'alias (« ssh <dns> »), la connexion se fait toujours sur VMn_IP.
+# Agent Git Bash (phrase tapée une fois par démarrage) : cat install/bashrc >> ~/.bashrc. Détails : README.md
 #
 # Usage : ./run.sh                (toutes les VM)
 #         ./run.sh gitlab         (seulement celles nommées)
 #         ./run.sh --force gitlab (nouvelle clé même si elle existe)
+#         ./run.sh --sudo gitlab  (en plus : sudo sans mot de passe, via /etc/sudoers.d/auth_vm-<user>)
 #         ./run.sh -h             (cette aide)
 # =============================================================================
 set -euo pipefail
@@ -22,12 +26,13 @@ usage() { sed -n '2,/^set -euo/{/^# *==*$/d;s/^# \{0,1\}//p}' "$0"; }
 # Couleurs seulement dans un terminal (pas dans un fichier ou un pipe), désactivables par NO_COLOR=1
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' B=$'\e[1m' N=$'\e[0m'; else G="" R="" Y="" B="" N=""; fi
 
-FORCE=0; NAMES=()
+FORCE=0; SUDO=0; NAMES=()
 for a in "$@"; do
   case "$a" in
     --force) FORCE=1 ;;
+    --sudo) SUDO=1 ;;
     -h|--help) usage; exit 0 ;;
-    -*) echo "${R}Erreur : option inconnue $a (--force, -h)${N}" >&2; exit 1 ;;
+    -*) echo "${R}Erreur : option inconnue $a (--force, --sudo, -h)${N}" >&2; exit 1 ;;
     *) NAMES+=("$a") ;;
   esac
 done
@@ -57,6 +62,15 @@ trap 'rm -f "$ASKPASS"' EXIT
 printf '#!/bin/sh\nprintf "%%s\\n" "$AUTH_VM_PASSWORD"\n' > "$ASKPASS"
 chmod 700 "$ASKPASS"
 
+# --sudo : script lancé sur la VM, mot de passe sur l'entrée standard (lu par sudo -S).
+# Fichier vérifié par visudo avant d'être posé (un sudoers invalide bloquerait sudo) ; pas de « . » dans le nom (ignoré par sudo).
+IFS= read -r -d '' SUDO_REMOTE <<'EOF' || true
+u=$(id -un); t=$(mktemp)
+printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$u" > "$t"
+sudo -S -p '' sh -c 'visudo -cqf "$1" >/dev/null && install -m 440 -o root -g root "$1" "/etc/sudoers.d/auth_vm-$2"' sh "$t" "$(printf %s "$u" | tr . _)"
+r=$?; rm -f "$t"; exit $r
+EOF
+
 CONFIG_DIR="${KEY_DIR}/config"
 # Config régénérée dans un dossier temporaire, puis mise à la place de config/ à la fin
 NEW_CONFIG="$(mktemp -d "${KEY_DIR}/.config.XXXXXX")"
@@ -80,6 +94,19 @@ place_key() {
   done
 }
 
+# SUDO_PHRASE : phrase de passe ajoutée aux clés qui n'en ont pas, .old compris (encore acceptée par la VM)
+protect_key() {
+  local f
+  [[ -n "${SUDO_PHRASE:-}" ]] || return 0
+  for f in "$1" "$1.old"; do
+    # -y -P "" ne réussit que sur une clé sans phrase de passe
+    if [[ -f "$f" ]] && ssh-keygen -y -P "" -f "$f" >/dev/null 2>&1; then
+      ssh-keygen -q -p -P "" -N "$SUDO_PHRASE" -f "$f" >/dev/null
+      echo "${Y}-- ${f##*/} : phrase de passe ajoutée${N}"
+    fi
+  done
+}
+
 FAILED=()
 i=1
 while name_var="VM${i}_NAME"; [[ -n "${!name_var:-}" ]]; do
@@ -87,6 +114,7 @@ while name_var="VM${i}_NAME"; [[ -n "${!name_var:-}" ]]; do
   ip_var="VM${i}_IP"; user_var="VM${i}_USER"; pass_var="VM${i}_PASSWORD"; port_var="VM${i}_PORT"
   ip="${!ip_var:?VM${i}_IP manquant}"; user="${!user_var:?VM${i}_USER manquant}"
   port="${!port_var:-22}"; password="${!pass_var:-}"
+  dns_var="VM${i}_DNS"; dns="${!dns_var:-}"
   group_var="VM${i}_GROUP"; prod_var="VM${i}_PROD"; prod_lc="VM${i}_prod"
   group="${!group_var:-}"
   if [[ -z "$group" ]]; then if [[ "${!prod_var:-${!prod_lc:-0}}" == 1 ]]; then group=prod; else group=defaut; fi; fi
@@ -98,14 +126,16 @@ while name_var="VM${i}_NAME"; [[ -n "${!name_var:-}" ]]; do
   mkdir -p "${KEY_DIR}/${group}"; chmod 700 "${KEY_DIR}/${group}"
   key="${KEY_DIR}/${group}/${name}_ed25519"
   place_key "$key" "$name"
+  protect_key "$key"
   target="${NEW_CONFIG}/${group}"
   [[ -f "$target" ]] || echo "# Généré par init_ssh_key/run.sh (${HERE}) : ne pas modifier à la main" > "$target"
   n=$i; i=$((i + 1))
 
-  # Alias écrit pour toutes les VM du .env, même celles non traitées cette fois
+  # Alias écrit pour toutes les VM du .env, même celles non traitées cette fois.
+  # VMn_DNS = second alias : « ssh <dns> » prend la même clé, et HostName reste l'IP (connue de known_hosts)
   cat >> "$target" <<EOF
 
-Host ${name}
+Host ${name}${dns:+ ${dns}}
   HostName ${ip}
   Port ${port}
   User ${user}
@@ -116,31 +146,47 @@ EOF
   if [[ ${#NAMES[@]} -gt 0 ]] && [[ " ${NAMES[*]} " != *" ${name} "* ]]; then continue; fi
   echo; echo "${B}==> ${name}${N} (${user}@${ip}:${port}, groupe ${group})"
 
-  if [[ -f "$key" ]]; then
-    if [[ $FORCE -eq 0 ]]; then echo " ${Y}-- déjà configurée, passée (--force pour refaire)${N}"; continue; fi
-  fi
-  if [[ -z "$password" ]]; then
-    echo " ${R}KO VM${n}_PASSWORD vide : impossible de déposer la clé${N}" >&2; FAILED+=("$name"); continue
-  fi
-  if [[ -f "$key" ]]; then mv -f "$key" "${key}.old"; mv -f "${key}.pub" "${key}.pub.old" 2>/dev/null || true; fi
-  ssh-keygen -q -t ed25519 -N "" -C "auth_vm:${name}" -f "$key"
-
   common=(-p "$port" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
-  # Dépôt idempotent de la clé publique (lue sur l'entrée standard)
-  if ! AUTH_VM_PASSWORD="$password" SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force \
-      ssh "${common[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
-      "${user}@${ip}" \
-      'umask 077; mkdir -p ~/.ssh; read -r k; grep -qxF "$k" ~/.ssh/authorized_keys 2>/dev/null || echo "$k" >> ~/.ssh/authorized_keys' \
-      < "${key}.pub"; then
-    echo " ${R}KO dépôt de la clé refusé (mot de passe, IP, ou SSH par mot de passe désactivé)${N}" >&2
-    drop_new_key "$key"; FAILED+=("$name"); continue
+  # Connexion par clé seule ; phrase de passe éventuelle fournie par askpass (BatchMode l'interdirait)
+  ssh_key=(env AUTH_VM_PASSWORD="${SUDO_PHRASE:-}" SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force
+    ssh "${common[@]}" -i "$key" -o IdentitiesOnly=yes -o PreferredAuthentications=publickey "${user}@${ip}")
+
+  if [[ -f "$key" && $FORCE -eq 0 ]]; then
+    echo " ${Y}-- clé déjà en place, passée (--force pour refaire)${N}"
+  else
+    if [[ -z "$password" ]]; then
+      echo " ${R}KO VM${n}_PASSWORD vide : impossible de déposer la clé${N}" >&2; FAILED+=("$name"); continue
+    fi
+    if [[ -f "$key" ]]; then mv -f "$key" "${key}.old"; mv -f "${key}.pub" "${key}.pub.old" 2>/dev/null || true; fi
+    ssh-keygen -q -t ed25519 -N "${SUDO_PHRASE:-}" -C "auth_vm:${name}" -f "$key"
+
+    # Dépôt idempotent de la clé publique (lue sur l'entrée standard)
+    if ! AUTH_VM_PASSWORD="$password" SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force \
+        ssh "${common[@]}" -o PubkeyAuthentication=no -o PreferredAuthentications=password,keyboard-interactive \
+        "${user}@${ip}" \
+        'umask 077; mkdir -p ~/.ssh; read -r k; grep -qxF "$k" ~/.ssh/authorized_keys 2>/dev/null || echo "$k" >> ~/.ssh/authorized_keys' \
+        < "${key}.pub"; then
+      echo " ${R}KO dépôt de la clé refusé (mot de passe, IP, ou SSH par mot de passe désactivé)${N}" >&2
+      drop_new_key "$key"; FAILED+=("$name"); continue
+    fi
+
+    if "${ssh_key[@]}" true; then
+      echo " ${G}OK connexion par clé${N}"
+    else
+      echo " ${R}KO clé déposée mais connexion par clé refusée (droits de ~/.ssh sur la VM ?)${N}" >&2
+      drop_new_key "$key"; FAILED+=("$name"); continue
+    fi
   fi
 
-  if ssh "${common[@]}" -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes "${user}@${ip}" true; then
-    echo " ${G}OK connexion par clé${N}"
+  [[ $SUDO -eq 1 ]] || continue
+  if "${ssh_key[@]}" 'sudo -n true' 2>/dev/null; then
+    echo " ${Y}-- sudo sans mot de passe déjà actif${N}"
+  elif [[ -z "$password" ]]; then
+    echo " ${R}KO VM${n}_PASSWORD vide : impossible d'activer sudo${N}" >&2; FAILED+=("$name")
+  elif printf '%s\n' "$password" | "${ssh_key[@]}" "$SUDO_REMOTE"; then
+    echo " ${G}OK sudo sans mot de passe${N}"
   else
-    echo " ${R}KO clé déposée mais connexion par clé refusée (droits de ~/.ssh sur la VM ?)${N}" >&2
-    drop_new_key "$key"; FAILED+=("$name")
+    echo " ${R}KO sudo refusé (mot de passe, ou ${user} absent des sudoers de la VM)${N}" >&2; FAILED+=("$name")
   fi
 done
 [[ $i -gt 1 ]] || { echo "${R}Erreur : aucune VM dans .env (VM1_NAME…)${N}" >&2; exit 1; }
